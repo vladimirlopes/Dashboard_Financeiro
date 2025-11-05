@@ -1,0 +1,2 @@
+- [x] Modificar templates/index.html para adicionar classe "highlight-despesas" ao <p> do valor do card Despesas
+- [x] Atualizar static/css/style.css para definir cor vermelha para .highlight-despesas

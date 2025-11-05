@@ -3,8 +3,39 @@ import sqlite3
 from datetime import datetime
 import webbrowser, threading
 
-app = Flask(__name__) 
+app = Flask(__name__, template_folder='templates', static_folder='static')
 app.secret_key = "chave-secreta"
+
+# Filtro personalizado para formatação de moeda brasileira
+
+def moeda_br(value):
+    try:
+        num = float(value)
+        integer_part = int(num)
+        decimal_part = int((num - integer_part) * 100)
+        integer_str = f"{integer_part:,}".replace(",", ".")
+        formatted = f"R$ {integer_str},{decimal_part:02d}"
+        return formatted
+    except (ValueError, TypeError):
+        return "R$ 0,00"
+
+
+def moeda_br_renda(value):
+    try:
+        num = float(value)
+        integer_part = int(num)
+        decimal_part = int((num - integer_part) * 100)
+        integer_str = f"{integer_part:,}".replace(",", ".")
+        formatted = f"{integer_str},{decimal_part:02d}"
+        return formatted
+    except (ValueError, TypeError):
+        return "0,00"
+
+
+
+
+app.jinja_env.filters['moeda_br'] = moeda_br
+app.jinja_env.filters['moeda_br_renda'] = moeda_br_renda
 
 # ---------------------------
 # 🔌 Conexão e inicialização do banco
@@ -37,13 +68,24 @@ def inicializar_banco():
         )
     ''')
     cursor.execute('''
-        CREATE TABLE IF NOT EXISTS metas (
+        CREATE TABLE IF NOT EXISTS rendas_extras (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             descricao TEXT,
             valor REAL,
-            prazo TEXT
+            data TEXT,
+            categoria TEXT DEFAULT 'Geral'
         )
     ''')
+    # Verificar e adicionar coluna 'data' se não existir
+    try:
+        cursor.execute("ALTER TABLE rendas_extras ADD COLUMN data TEXT")
+    except sqlite3.OperationalError:
+        pass  # Coluna já existe
+    # Verificar e adicionar coluna 'categoria' se não existir
+    try:
+        cursor.execute("ALTER TABLE rendas_extras ADD COLUMN categoria TEXT DEFAULT 'Geral'")
+    except sqlite3.OperationalError:
+        pass  # Coluna já existe
     conn.commit()
     conn.close()
 
@@ -57,7 +99,6 @@ def index():
     conn = get_db_connection()
     cursor = conn.cursor()
 
-    # Totais
     cursor.execute("SELECT IFNULL(SUM(valor),0) FROM receitas")
     total_receitas = cursor.fetchone()[0]
 
@@ -66,18 +107,15 @@ def index():
 
     saldo_atual = total_receitas - total_despesas
 
-    # Metas
-    cursor.execute("SELECT * FROM metas")
-    metas = cursor.fetchall()
-
-    # Listas completas
     cursor.execute("SELECT * FROM receitas ORDER BY data DESC")
     receitas = cursor.fetchall()
 
     cursor.execute("SELECT * FROM despesas ORDER BY data DESC")
     despesas = cursor.fetchall()
 
-    # 📊 Gráficos
+    cursor.execute("SELECT * FROM rendas_extras ORDER BY data DESC")
+    renda_extra = cursor.fetchall()
+
     cursor.execute("SELECT descricao, SUM(valor) FROM despesas GROUP BY descricao")
     despesas_por_categoria = [(row[0] or "Outros", row[1]) for row in cursor.fetchall()]
 
@@ -90,6 +128,13 @@ def index():
     cursor.execute("SELECT strftime('%Y-%m', data), SUM(valor) FROM despesas GROUP BY strftime('%Y-%m', data)")
     despesas_mes = {row[0]: row[1] for row in cursor.fetchall()}
 
+    cursor.execute("SELECT categoria, SUM(valor) FROM rendas_extras GROUP BY categoria")
+    renda_extra_por_categoria = [(row[0] or "Outros", row[1]) for row in cursor.fetchall()]
+
+    cursor.execute("SELECT categoria, SUM(valor) FROM receitas GROUP BY categoria")
+    receitas_por_categoria = [(row[0] or "Outros", row[1]) for row in cursor.fetchall()]
+
+
     meses = sorted(set(receitas_mes.keys()) | set(despesas_mes.keys()))
     receitas_mensal = [(m, receitas_mes.get(m, 0)) for m in meses]
     despesas_mensal = [(m, despesas_mes.get(m, 0)) for m in meses]
@@ -101,13 +146,16 @@ def index():
         total_receitas=total_receitas,
         total_despesas=total_despesas,
         saldo_atual=saldo_atual,
-        metas=metas,
         receitas=receitas,
         despesas=despesas,
+        renda_extra=renda_extra,
+        renda_extra_por_categoria=renda_extra_por_categoria,
         despesas_por_categoria=despesas_por_categoria,
         receitas_por_categoria=receitas_por_categoria,
         receitas_mensal=receitas_mensal,
-        despesas_mensal=despesas_mensal
+        despesas_mensal=despesas_mensal,
+      
+
     )
 
 # ---------------------------
@@ -116,7 +164,8 @@ def index():
 @app.route('/adicionar_receita', methods=['POST'])
 def adicionar_receita():
     descricao = request.form['descricao']
-    valor = float(request.form['valor'])
+    valor_str = request.form['valor']
+    valor = float(valor_str.replace('.', '').replace(',', '.'))  # ex: "2.500,00" → 2500.00
     data = request.form['data']
     categoria = request.form.get('categoria', 'Geral')
 
@@ -131,7 +180,8 @@ def adicionar_receita():
 @app.route('/adicionar_despesa', methods=['POST'])
 def adicionar_despesa():
     descricao = request.form['descricao']
-    valor = float(request.form['valor'])
+    valor_str = request.form['valor']
+    valor = float(valor_str.replace('.', '').replace(',', '.'))
     data = request.form['data']
     categoria = request.form.get('categoria', 'Geral')
 
@@ -143,18 +193,20 @@ def adicionar_despesa():
     flash("Despesa adicionada!", "success")
     return redirect(url_for('index'))
 
-@app.route('/adicionar_meta', methods=['POST'])
-def adicionar_meta():
+@app.route('/adicionar_renda_extra', methods=['POST'])
+def adicionar_renda_extra():
     descricao = request.form['descricao']
-    valor = float(request.form['valor'])
-    prazo = request.form['prazo']
+    valor_str = request.form['valor']
+    valor = float(valor_str.replace('.', '').replace(',', '.'))
+    data = request.form['data']
+    categoria = request.form.get('categoria', 'Geral')
 
     conn = get_db_connection()
-    conn.execute("INSERT INTO metas (descricao, valor, prazo) VALUES (?,?,?)",
-                 (descricao, valor, prazo))
+    conn.execute("INSERT INTO rendas_extras (descricao, valor, data, categoria) VALUES (?,?,?,?)",
+                 (descricao, valor, data, categoria))
     conn.commit()
     conn.close()
-    flash("Meta adicionada!", "success")
+    flash("Renda extra adicionada!", "success")
     return redirect(url_for('index'))
 
 # ---------------------------
@@ -167,7 +219,7 @@ def excluir_receita(id):
     conn.commit()
     conn.close()
     flash("Receita excluída!", "success")
-    return redirect(url_for('index'))
+    return redirect(request.referrer or url_for('receitas'))
 
 @app.route('/excluir_despesa/<int:id>', methods=['POST'])
 def excluir_despesa(id):
@@ -176,16 +228,37 @@ def excluir_despesa(id):
     conn.commit()
     conn.close()
     flash("Despesa excluída!", "success")
-    return redirect(url_for('index'))
+    return redirect(request.referrer or url_for('despesas'))
 
-@app.route('/excluir_meta/<int:id>', methods=['POST'])
-def excluir_meta(id):
+@app.route('/excluir_renda_extra/<int:id>', methods=['POST'])
+def excluir_renda_extra(id):
     conn = get_db_connection()
-    conn.execute("DELETE FROM metas WHERE id=?", (id,))
+    conn.execute("DELETE FROM rendas_extras WHERE id=?", (id,))
     conn.commit()
     conn.close()
-    flash("Meta excluída!", "success")
-    return redirect(url_for('index'))
+    flash("Renda extra excluída!", "success")
+    return redirect(request.referrer or url_for('renda_extra'))
+@app.route('/receitas')
+def receitas():
+    conn = get_db_connection()
+    receitas = conn.execute("SELECT * FROM receitas ORDER BY data DESC").fetchall()
+    conn.close()
+    return render_template('receitas.html', receitas=receitas)
+
+@app.route('/despesas')
+def despesas():
+    conn = get_db_connection()
+    despesas = conn.execute("SELECT * FROM despesas ORDER BY data DESC").fetchall()
+    conn.close()
+    return render_template('despesas.html', despesas=despesas)
+
+@app.route('/renda_extra')
+def renda_extra():
+    conn = get_db_connection()
+    renda_extra = conn.execute("SELECT * FROM rendas_extras ORDER BY data DESC").fetchall()
+    conn.close()
+    return render_template('renda_extra.html', renda_extra=renda_extra)
+
 
 # ---------------------------
 # 🚀 Inicialização
